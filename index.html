@@ -547,7 +547,6 @@ function App(){
  const togglePause=()=>setCo(c=>{const g=c.g;if(!g)return c;let ng;if(!g.paused){ng={...g,paused:true,pAt:Date.now()};}else{const d=Date.now()-g.pAt;ng={...g,paused:false,t0:g.t0+d,pw:Object.fromEntries(Object.entries(g.pw).map(([k,q])=>[k,{...q,t0:q.t0+d}]))};}broadcastCoop('state',{g:ng});return{...c,g:ng}});
  const startCo=()=>{if(canStart)setCo(c=>{const next=startG(c,cwr.current);broadcastCoop('start',{g:next.g});return next})};
  const addBot=()=>setCo(c=>{const b=BOTS.find(x=>!c.players.some(p=>p.id===x[0]));if(!b)return c;const nextPlayers=[...c.players,{id:b[0],ready:true}];broadcastCoop('bots',{bots:nextPlayers.filter(p=>botOf(p.id)).map(p=>p.id)});return{...c,players:nextPlayers}});
- const askCrown=p=>setAsk({msg:`Передати корону хоста гравцю ${pn(p.id)}?`,fn:()=>{const tn=pn(p.id);setCo(c=>({...c,hostId:p.id}));broadcastCoop('crown',{targetId:p.id,name:tn});toast('👑 Корону хоста передано гравцю '+tn)}});
  const copyRoom=()=>{try{navigator.clipboard.writeText(location.origin+location.pathname+'?room='+co.code)}catch(e){}setCcopied(true);setTimeout(()=>setCcopied(false),1800)};
 
   // Real Coop Multiplayer over Supabase Realtime
@@ -556,6 +555,11 @@ function App(){
   const coChanRef = useRef(null);
   const coChanSubRef = useRef(false);
   const nickMapRef = useRef({});
+  // Епоха хоста: кожна передача корони збільшує її. Застарілі заяви «я хост» зі старою епохою ігноруються,
+  // тому корона передається одразу й не «відскакує» назад після синхронізації присутності.
+  const hostEpochRef = useRef(0);
+  const epochCodeRef = useRef('');
+  const askCrown=p=>setAsk({msg:`Передати корону хоста гравцю ${pn(p.id)}?`,fn:()=>{const tn=pn(p.id),ep=hostEpochRef.current+1;hostEpochRef.current=ep;setCo(c=>({...c,hostId:p.id}));broadcastCoop('crown',{targetId:p.id,name:tn,epoch:ep});toast('Корону хоста передано гравцю '+tn)}});
   const meRef = useRef(me); meRef.current = me;
 
   const trackSelf = (chan) => {
@@ -569,6 +573,7 @@ function App(){
     name: meRef.current,
     ready: meObj ? !!meObj.ready : true,
     isHost: amHost,
+    hostEpoch: hostEpochRef.current,
     joinedAt: joinTsRef.current,
     cfg: amHost ? cur.cfg : undefined,
     bots: amHost ? cur.players.filter(p => botOf(p.id)).map(p => p.id) : undefined
@@ -601,8 +606,10 @@ function App(){
      if(!humans.some(p => p.id === 'me')){
       humans.unshift({ id: 'me', name: meRef.current, ready: true });
      }
-     const hostCandidates = remoteHumans.filter(h => h.isHost);
-     const presenceHost = hostCandidates[0];
+     const hostCandidates = remoteHumans.filter(h => h.isHost && (h.hostEpoch || 0) >= hostEpochRef.current)
+       .sort((a, b) => (b.hostEpoch || 0) - (a.hostEpoch || 0) || (a.joinedAt || 0) - (b.joinedAt || 0));
+      const presenceHost = hostCandidates[0];
+      if(presenceHost && (presenceHost.hostEpoch || 0) > hostEpochRef.current) hostEpochRef.current = presenceHost.hostEpoch;
      let newHost = c.hostId;
      if(presenceHost){
       newHost = presenceHost.id === myPid ? 'me' : presenceHost.id;
@@ -654,10 +661,11 @@ function App(){
       return next;
      });
     } else if(payload.type === 'crown'){
-     const targetLocal = payload.targetId === myPid ? 'me' : payload.targetId;
-     setCo(c => ({ ...c, hostId: targetLocal }));
-     toast('👑 Хостом кімнати став ' + (payload.targetId === myPid ? 'ви' : (payload.name || pn(payload.targetId))));
-    } else if(payload.type === 'lobby'){
+      hostEpochRef.current = Math.max(hostEpochRef.current, payload.epoch || 0);
+      const targetLocal = payload.targetId === myPid ? 'me' : payload.targetId;
+      setCo(c => ({ ...c, hostId: targetLocal }));
+      toast('Хостом кімнати став ' + (payload.targetId === myPid ? 'ви' : (payload.name || pn(payload.targetId))));
+     } else if(payload.type === 'lobby'){
      setCo(c => ({ ...c, g: null, players: c.players.map(p => ({ ...p, ready: !!botOf(p.id) })) }));
     } else if(payload.type === 'kick'){
      if(payload.targetId === myPid){
@@ -680,7 +688,8 @@ function App(){
   };
 
   useEffect(()=>{
-   if(tab === 'co' && co.code){
+   if(epochCodeRef.current !== co.code){ epochCodeRef.current = co.code; hostEpochRef.current = 0; }
+    if(tab === 'co' && co.code){
     initCoopRealtime(co.code);
    }
    return () => {
@@ -906,15 +915,14 @@ function App(){
      
     </div>
     <div className={card+' space-y-2'}>
-     <div className='flex items-center justify-between'><div className='flex items-center gap-2'><h2 className='font-bold'>Гравці ({co.players.length})</h2>{iHost&&co.players.some(x=>!botOf(x.id)&&x.id!==co.hostId)&&<span className='text-xs font-normal opacity-50'>(ПКМ — передати корону)</span>}</div><div className='flex gap-2'>{iHost&&<button className={btn+' !py-1 text-sm'} onClick={addBot}><Ic n='plus'/> Додати бота</button>}<button className={btn+' !py-1 text-sm'} onClick={leaveLobby}><Ic n='login'/> Вийти з лобі</button></div></div>
+     <div className='flex items-center justify-between'><div className='flex items-center gap-2'><h2 className='font-bold'>Гравці ({co.players.length})</h2></div><div className='flex gap-2'>{iHost&&<button className={btn+' !py-1 text-sm'} onClick={addBot}><Ic n='plus'/> Додати бота</button>}<button className={btn+' !py-1 text-sm'} onClick={leaveLobby}><Ic n='login'/> Вийти з лобі</button></div></div>
      {co.players.map(p=>{
-      const canGiveCrown = iHost && !botOf(p.id) && p.id !== co.hostId;
       return (
-       <div key={p.id} onContextMenu={e=>{if(canGiveCrown){e.preventDefault();askCrown(p)}}} title={canGiveCrown?'ПКМ: передати корону хоста':undefined} className={`flex items-center gap-3 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 transition ${canGiveCrown?'cursor-pointer hover:ring-1 hover:ring-amber-400/60':''}`}>
+       <div key={p.id} className='flex items-center gap-3 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-700'>
         <span className='w-8 h-8 rounded-full bg-emerald-600 text-white font-bold flex items-center justify-center'>{(pn(p.id)[0]||'?').toUpperCase()}</span>
         <span className='flex-1 truncate font-semibold flex items-center gap-2'>{pn(p.id)}{botOf(p.id)&&<span className='text-xs opacity-50'> (бот)</span>}{p.id===co.hostId&&<span className='text-amber-500' title='Хост кімнати'><Ic n='crown'/></span>}{p.id==='me'&&<span className='text-xs opacity-50'>(ви)</span>}</span>
         <span className={'px-2 py-0.5 rounded-full text-xs font-bold '+(p.ready?'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300':'bg-amber-400/20 text-amber-600 dark:text-amber-300')}>{p.ready?'Готовий':'Очікує'}</span>
-        {p.id==='me'?<button className={btn+' !py-1 text-sm'} onClick={()=>setCo(c=>({...c,players:c.players.map(x=>x.id==='me'?{...x,ready:!x.ready}:x)}))}>{p.ready?'Скасувати':'Я готовий'}</button>:iHost&&<div className='flex items-center gap-1.5'>{canGiveCrown&&<button className={btn+' !py-1 text-xs text-amber-500 flex items-center gap-1'} title='Зробити хостом' onClick={()=>askCrown(p)}><Ic n='crown'/> Хост</button>}<button className='text-red-500 text-sm flex items-center gap-1' onClick={()=>setCo(c=>{const np=c.players.filter(x=>x.id!==p.id);if(botOf(p.id))broadcastCoop('bots',{bots:np.filter(x=>botOf(x.id)).map(x=>x.id)});else broadcastCoop('kick',{targetId:p.id});return{...c,players:np}})}><Ic n='x'/> Кікнути</button></div>}
+        {p.id==='me'?<button className={btn+' !py-1 text-sm'} onClick={()=>setCo(c=>({...c,players:c.players.map(x=>x.id==='me'?{...x,ready:!x.ready}:x)}))}>{p.ready?'Скасувати':'Я готовий'}</button>:iHost&&<div className='flex items-center gap-1.5'>{!botOf(p.id)&&p.id!==co.hostId&&<button className={btn+' !py-1 text-xs text-amber-500 flex items-center gap-1'} title='Зробити хостом' onClick={()=>askCrown(p)}><Ic n='crown'/> Хост</button>}<button className='text-red-500 text-sm flex items-center gap-1' onClick={()=>setCo(c=>{const np=c.players.filter(x=>x.id!==p.id);if(botOf(p.id))broadcastCoop('bots',{bots:np.filter(x=>botOf(x.id)).map(x=>x.id)});else broadcastCoop('kick',{targetId:p.id});return{...c,players:np}})}><Ic n='x'/> Кікнути</button></div>}
        </div>
       );
      })}
